@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ByteMarket · Panel de Inventario Inteligente</title>
-<link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css">
 </head>
 <body>
     <header class="topbar">
@@ -87,10 +87,11 @@
                             <th>Precio</th>
                             <th>Stock (Mín)</th>
                             <th>Estado</th>
+                            <th>Acciones</th>
                         </tr>
                     </thead>
                     <tbody id="tabla-productos">
-                        <tr><td colspan="6" class="empty-msg">Cargando datos desde Supabase...</td></tr>
+                        <tr><td colspan="7" class="empty-msg">Cargando datos desde Supabase...</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -98,19 +99,19 @@
     </main>
 
     <script>
-        // Sustituye estos valores por los de tu proyecto en Supabase (Project Settings -> API)
-        const SUPABASE_URL = "https://tugisllbggytxvfmithe.supabase.co";
-        const SUPABASE_KEY = "sb_publishable_mt53Mhjxp2W6vyUxG_jS-w_gA7uuuon"; // Pega aquí tu clave completa copiada de Supabase
+        const SUPABASE_URL = "https://supabase.co";
+        const SUPABASE_KEY = "sb_publishable_mt53Mhjxp2W6vyUxG_jS-w_gA7uuuon";
 
         let productosCache = [];
 
+        function calcularEstado(unidades, stockMinimo) {
+            if (unidades === 0) return "AGOTADO";
+            if (unidades <= stockMinimo) return "BAJO";
+            return "DISPONIBLE";
+        }
+
         async function cargarProductos() {
             const tbody = document.getElementById("tabla-productos");
-            if (SUPABASE_URL.includes("TU_PROYECTO")) {
-                tbody.innerHTML = '<tr><td colspan="6" class="empty-msg">Configura tu SUPABASE_URL y SUPABASE_KEY en index.html para ver datos reales.</td></tr>';
-                return;
-            }
-
             try {
                 const res = await fetch(`${SUPABASE_URL}/rest/v1/productos?select=*&order=sku.asc`, {
                     headers: {
@@ -123,7 +124,7 @@
                 actualizarKPIs(productosCache);
                 renderizarTabla();
             } catch (err) {
-                tbody.innerHTML = `<tr><td colspan="6" class="empty-msg">Error: ${err.message}</td></tr>`;
+                tbody.innerHTML = `<tr><td colspan="7" class="empty-msg">Error: ${err.message}</td></tr>`;
             }
         }
 
@@ -156,7 +157,7 @@
             });
 
             if (filtrados.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="6" class="empty-msg">No hay productos que coincidan con el filtro.</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="7" class="empty-msg">No hay productos que coincidan con el filtro.</td></tr>';
                 return;
             }
 
@@ -168,8 +169,91 @@
                     <td>${Number(p.precio).toFixed(2)} €</td>
                     <td>${p.unidades} <small>(Mín: ${p.stock_minimo})</small></td>
                     <td><span class="badge badge-${p.estado.toLowerCase()}">${p.estado}</span></td>
+                    <td style="display: flex; gap: 6px;">
+                        <button onclick="registrarMovimientoWeb('${p.sku}', 'ENTRADA')" class="btn-secondary" style="padding: 4px 8px; color: #10b981; border-color: #10b981;" title="Registrar Entrada">+ Entrada</button>
+                        <button onclick="registrarMovimientoWeb('${p.sku}', 'SALIDA')" class="btn-secondary" style="padding: 4px 8px; color: #f87171; border-color: #f87171;" title="Registrar Salida">- Salida</button>
+                        <button onclick="registrarMovimientoWeb('${p.sku}', 'AJUSTE')" class="btn-secondary" style="padding: 4px 8px;" title="Ajustar conteo físico">Ajuste</button>
+                    </td>
                 </tr>
             `).join("");
+        }
+
+        async function registrarMovimientoWeb(sku, tipo) {
+            const producto = productosCache.find(p => p.sku === sku);
+            if (!producto) return;
+
+            const textoPrompt = tipo === "AJUSTE"
+                ? `Stock actual de ${sku}: ${producto.unidades}.\nIntroduce el NUEVO conteo físico real:`
+                : `Stock actual de ${sku}: ${producto.unidades}.\n¿Cuántas unidades deseas registrar en ${tipo}?`;
+
+            const entrada = prompt(textoPrompt);
+            if (entrada === null) return;
+
+            const cantidad = parseInt(entrada.trim());
+            if (isNaN(cantidad) || (tipo !== "AJUSTE" && cantidad <= 0) || (tipo === "AJUSTE" && cantidad < 0)) {
+                alert("Error: Introduce una cantidad numérica válida.");
+                return;
+            }
+
+            let nuevoStock = producto.unidades;
+            if (tipo === "ENTRADA") {
+                nuevoStock += cantidad;
+            } else if (tipo === "SALIDA") {
+                if (cantidad > producto.unidades) {
+                    alert(`REGLA DE NEGOCIO BLOQUEADA: Salida imposible. Stock disponible: ${producto.unidades}, solicitado: ${cantidad}.`);
+                    return;
+                }
+                nuevoStock -= cantidad;
+            } else if (tipo === "AJUSTE") {
+                nuevoStock = cantidad;
+            }
+
+            const motivoInput = prompt(`Motivo del movimiento (${tipo === "AJUSTE" ? "OBLIGATORIO" : "opcional"}):`);
+            if (motivoInput === null) return;
+            if (tipo === "AJUSTE" && motivoInput.trim() === "") {
+                alert("REGLA DE NEGOCIO BLOQUEADA: Un movimiento de AJUSTE requiere especificar un motivo.");
+                return;
+            }
+
+            const motivoFinal = motivoInput.trim() === "" ? "Operación estándar desde panel web" : motivoInput.trim();
+            const nuevoEstado = calcularEstado(nuevoStock, producto.stock_minimo);
+
+            try {
+                const resProd = await fetch(`${SUPABASE_URL}/rest/v1/productos?sku=eq.${encodeURIComponent(sku)}`, {
+                    method: "PATCH",
+                    headers: {
+                        "apikey": SUPABASE_KEY,
+                        "Authorization": `Bearer ${SUPABASE_KEY}`,
+                        "Content-Type": "application/json",
+                        "Prefer": "return=minimal"
+                    },
+                    body: JSON.stringify({ unidades: nuevoStock, estado: nuevoEstado })
+                });
+                if (!resProd.ok) throw new Error("No se pudo actualizar el stock del producto.");
+
+                await fetch(`${SUPABASE_URL}/rest/v1/movimientos`, {
+                    method: "POST",
+                    headers: {
+                        "apikey": SUPABASE_KEY,
+                        "Authorization": `Bearer ${SUPABASE_KEY}`,
+                        "Content-Type": "application/json",
+                        "Prefer": "return=minimal"
+                    },
+                    body: JSON.stringify({
+                        sku_producto: sku,
+                        tipo: tipo,
+                        unidades: cantidad,
+                        motivo: motivoFinal
+                    })
+                });
+
+                const msg = document.getElementById("mensaje-estado");
+                msg.textContent = `[OK] ${tipo} registrada en ${sku}. Nuevo stock: ${nuevoStock} (${nuevoEstado}).`;
+                msg.style.color = "#10b981";
+                cargarProductos();
+            } catch (err) {
+                alert("Error al sincronizar movimiento: " + err.message);
+            }
         }
 
         document.getElementById("form-producto").addEventListener("submit", async (e) => {
@@ -177,11 +261,7 @@
             const msg = document.getElementById("mensaje-estado");
             const unidades = parseInt(document.getElementById("unidades").value);
             const stockMinimo = parseInt(document.getElementById("stock_minimo").value);
-
-            // Cálculo automático del estado igual que en Java
-            let estado = "DISPONIBLE";
-            if (unidades === 0) estado = "AGOTADO";
-            else if (unidades <= stockMinimo) estado = "BAJO";
+            const estado = calcularEstado(unidades, stockMinimo);
 
             const nuevoProducto = {
                 sku: document.getElementById("sku").value.toUpperCase().trim(),
